@@ -1,65 +1,133 @@
 
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
 import httpx
 import requests
-from datetime import datetime, date
-
+from datetime import datetime, date, timedelta  
+import pandas as pd
 import smtplib
 from email.message import EmailMessage
+from openpyxl import load_workbook
+import csv
+
+# -----------------------------
+# Config
+# -----------------------------
+EXCEL_PATH = r"S:\PFS\TRANSACTION FLOW DEPARTMENT\Reporting & Technology\Auth Tracking\Payor Portal Downloader\All Payer's PDF Links\All Phases PDF URL Links.xlsx"
+OUTPUT_CSV = f"payor_pdf_link_status_{date.today().isoformat()}.csv"
+RECENT_DAYS = 1
 
 
 def check_pdf_headers(url):
     with httpx.Client(follow_redirects=True) as client:
-        r = client.head(url)
-    return r.headers
+        try:
+            r = client.head(url)
+            if r.status_code in (405, 403): ##HEADE blocked
+                r = client.get(url, headers={"Range": "bytes=0-0"})
+            return r.status_code, r.headers.get("Last-Modified")
+        
+        except httpx.RequestError as e:     
+            print(f"An error occurred while requesting {url}: {e}")
+            return None, None
 
-def send_notification(flow_url, payload):
-    response = requests.post(
-        flow_url, json=payload, headers={"Content-Type": "application/json"}, verify=False
-    )
-    print(response.status_code, response.text)
 
-def send_email(subject:str, body:str):
+def send_combined_email(email_alerts: dict[str, list[str]],OUTPUT_CSV: str):
+    if not email_alerts:
+        print("No alerts to send.")
+        return
     # Implementation for sending email
     smtp_server = "smtp.hfhs.org";
     smpt_port = 25
     recipient_email = "slade1@hfhs.org"
 
+    # Combine all alerts into one email body
+    sections =[]
+    for payor, alerts in email_alerts.items():
+        sections.append(f"Payor: {payor}\n" + "\n".join(alerts) + "\n")
+    body = "Hi,\n\nAlerts found for the following Payors:\n\n" + "\n".join(sections) + f"\nPlease see attached CSV for details.\n\nAutomated message – please do not reply."
+        
+
     msg = EmailMessage()
-    msg['Subject'] = subject
+    msg["Subject"] = f"PDF Link Alerts - {date.today().isoformat()}"
     msg['From'] = "RevenueCycle@hfhs.org"
     msg['To'] = recipient_email
     msg.set_content(body)
+    # Attach the CSV file
+    csv_path = Path.cwd() / OUTPUT_CSV
+    msg.add_attachment(open(csv_path, "rb").read(), maintype="text", subtype="csv", filename=OUTPUT_CSV)
 
     with smtplib.SMTP(smtp_server, smpt_port) as server:
         server.send_message(msg)
         
-    print(f"Email sent to {recipient_email} with subject: {subject}")
+    print(f"Email sent to {recipient_email} with {len(email_alerts)} payors having alerts.\n {OUTPUT_CSV} attached.")
+
+def read_payor_urls_from_excel(excel_path :str) -> dict[str, set[str]]:
+    wb = load_workbook(excel_path, data_only=True)
+    ws = wb.active  # or wb["SheetName"]
+
+    payor_url_map: dict[str, set[str]] = {}
+
+    for row in ws.iter_rows(min_row=2):  # skip header
+        payor = row[0].value
+        if not payor:
+            continue
+
+        # Initialize set once per payor
+        if payor not in payor_url_map:
+            payor_url_map[payor] = set()
+
+        for cell in row[1:7]:  # Hardcoded 7 hyperlink columns
+            if cell.hyperlink and cell.hyperlink.target: ## check if it contains hyperlink
+                payor_url_map[payor].add(cell.hyperlink.target.strip())
+            elif isinstance(cell.value, str) and cell.value.startswith("http"): ## cell text starts with http
+                payor_url_map[payor].add(cell.value.strip())
+
+    # Convert sets → lists for downstream compatibility
+    return {payor: list(urls) for payor, urls in payor_url_map.items()}
+
+
+
+def is_recent(last_modified: str| None) -> bool:
+    if not last_modified:
+        return False
+
+    try:
+        dt = parsedate_to_datetime(last_modified).date()
+        return (date.today() - dt) <= timedelta(days=RECENT_DAYS)
+    except ValueError as e:
+        print(f"Error parsing Last-Modified date: {e}")
+        return False
+
+
+
+
 
 def main():
+    payor_urls = read_payor_urls_from_excel(EXCEL_PATH)
+
+    for payor, urls in payor_urls.items():
+        print(f"{payor}: {len(urls)} unique URLs")     
     
-    url = "https://www.bcbsm.com/amslibs/content/dam/public/consumer/faqs/priorauth-medical-drug-list.pdf"
+    email_alerts = {}
+    
 
-    headers = check_pdf_headers(url)
+    with open(OUTPUT_CSV, mode='w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(["Payor", "pdf-URL", "Status Code", "Last-Modified"])
+        for payor, urls in payor_urls.items():
+            for url in urls:
+                status_code, last_modified = check_pdf_headers(url)
+                
+                #Email condition check
+                recent = is_recent(last_modified)
+                if status_code !=200 or recent:
+                    email_alerts.setdefault(payor, []).append( f"- {url}\n  Status: {status_code}\n  Last-Modified: {last_modified}")
+                    writer.writerow([payor, url, status_code , last_modified]) ## write to csv
 
-    print("PDF Last-Modified:", headers.get("last-modified"))
-    print("ETag:", headers.get("etag"))
-    print("Content-Length:", headers.get("content-length"))
+   
+    send_combined_email(email_alerts, OUTPUT_CSV)
 
-    Flow_URL = f"https://defaultd3523db7f84a4a24a815cd4ba4691c.9c.environment.api.powerplatform.com:443/powerautomate/automations/direct/workflows/080ab03e9f634941b686f0c421868a21/triggers/manual/paths/invoke?api-version=1&sp=%2Ftriggers%2Fmanual%2Frun&sv=1.0&sig=95ykpMXqMfZ1KPjCm-L-VLq1xC5qUk8lkReZ2FcmOHc"
-    payload = {
-        "to": "slade1@hfhs.org",
-        "subject": "Working automation flow",
-        "body": f"Hi, \n\n The pdf link is \n {url}\n and it was last modified on {headers.get('last-modified')} \n\n Thanks \n\n Automated message please do not reply to this email id"
-        }
-
-    dt = datetime.strptime(headers.get('last-modified'), "%a, %d %b %Y %H:%M:%S GMT")
-    header_date = dt.date()
-
-    if header_date == date.today():
-        send_notification(Flow_URL, payload)
-        send_email(subject=payload['subject'], body=payload['body'])
-    else:
-        print(f"The file was generated on {header_date} and it is not as today's date {date.today()} so hence file was not modified and there no email/notification was send")
 
 if __name__ == "__main__":
     main()

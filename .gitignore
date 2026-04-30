@@ -1,1 +1,8 @@
 logs/
+payor_pdf_link_status_2026-04-29.csv
+payor_pdf_link_status_2026-04-30.csv
+url.spec
+build/
+build/url/PKG-00.toc
+dist/
+dist/url.exe
